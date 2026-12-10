@@ -173,7 +173,48 @@ export const listSync = (
 export const extract = (
   opt: WithAliases<ExtractOptions>,
   files?: string[],
-): Promise<void> => core.extract(fill(opt, fs, true), files)
+): Promise<void> => {
+  const options = fill<core.ExtractOptions>(opt, fs, true)
+  // The built-in file system has a sync form with the same behavior.
+  // A file or an in-memory archive can be extracted without the
+  // promise for each entry, while callers that give a callback, a
+  // transform, or a stream keep the async path.
+  if (
+    (options.fs === fs || options.fs === nodeFs.promises) &&
+    syncExtractInput(options)
+  ) {
+    try {
+      coreExtractSync(
+        { ...options, fs: fsSync } as unknown as core.ExtractOptionsSync,
+        files,
+      )
+      return Promise.resolve()
+    } catch (er) {
+      return Promise.reject(er)
+    }
+  }
+  return core.extract(options, files)
+}
+
+// True when an extraction has no part that must wait. A `Blob`, a
+// `ReadableStream`, and an async iterable do not fit the sync reader.
+const syncExtractInput = (opt: core.ExtractOptions): boolean => {
+  if (opt.transform || opt.onEntry) return false
+  const input = opt.input
+  if (
+    input === undefined ||
+    input instanceof Uint8Array ||
+    input instanceof ArrayBuffer
+  ) {
+    return true
+  }
+  return (
+    typeof input === 'object' &&
+    input !== null &&
+    Symbol.iterator in input &&
+    !(Symbol.asyncIterator in input)
+  )
+}
 
 /** The sync form of `extract`. */
 export const extractSync = (

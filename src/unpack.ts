@@ -75,6 +75,12 @@ export class UnpackBase<
   opt: O
   /** The absolute path of the extraction directory. */
   cwd: string
+  /**
+   * The directory that the entries are written into. It is `cwd`,
+   * or a temporary directory that is moved to `cwd` at the end of a
+   * transactional extraction.
+   */
+  root: string
   win32: boolean
   strip: number
   maxDepth: number
@@ -102,6 +108,9 @@ export class UnpackBase<
   dirname: (path: string) => string
   /** Set when an error stops the extraction. */
   fatal?: { error: unknown }
+  // The first type of each path that the extraction accepted. A
+  // second entry for a path is reported as soon as it is read.
+  #seen = new Map<string, EntryTypeName>()
 
   constructor(options: O) {
     const opt = (this.opt = ownOptions(options))
@@ -117,6 +126,7 @@ export class UnpackBase<
       throw new TypeError('cwd must be an absolute path')
     }
     this.cwd = this.resolve(cwd, '')
+    this.root = this.cwd
 
     if (typeof opt.uid === 'number' || typeof opt.gid === 'number') {
       // need both or neither
@@ -195,6 +205,7 @@ export class UnpackBase<
    * is set.
    */
   entryError(er: unknown, entry: E): void {
+    er = this.publicPath(er, entry)
     if (this.fatal?.error === er || (er as Error)?.name === 'CwdError') {
       throw er
     }
@@ -205,6 +216,28 @@ export class UnpackBase<
   fail(error: unknown): unknown {
     this.fatal ??= { error }
     return error
+  }
+
+  // Change the paths in an error and in the entry to the paths below
+  // `cwd`, when the entry was written into a temporary directory.
+  publicPath(er: unknown, entry: E): unknown {
+    if (this.root === this.cwd) return er
+    const { root, cwd } = this
+    if (entry.absolute) {
+      entry.absolute = entry.absolute.replaceAll(root, cwd)
+    }
+    if (typeof er === 'object' && er !== null) {
+      const e = er as { message?: unknown; [k: string]: unknown }
+      if (typeof e.message === 'string') {
+        e.message = e.message.replaceAll(root, cwd)
+      }
+      for (const key of ['path', 'symlink', 'dest', 'target']) {
+        if (typeof e[key] === 'string') {
+          e[key] = (e[key] as string).replaceAll(root, cwd)
+        }
+      }
+    }
+    return er
   }
 
   // Remove the root of an absolute path, and refuse a path that can
@@ -335,29 +368,29 @@ export class UnpackBase<
       return false
     }
 
-    const { cwd } = this
-    let absolute = this.resolve(cwd, entry.path)
+    const { root } = this
+    let absolute = this.resolve(root, entry.path)
 
     // The checks above refuse a path that leaves the extraction
     // directory. This check is defense in depth.
     if (
       !this.preservePaths &&
-      absolute !== cwd &&
+      absolute !== root &&
       // A root, such as `/` or `c:/`, ends with a slash.
-      !absolute.startsWith(cwd.endsWith('/') ? cwd : cwd + '/')
+      !absolute.startsWith(root.endsWith('/') ? root : root + '/')
     ) {
       this.warn('TAR_ENTRY_ERROR', 'path escaped extraction target', {
         entry,
         path: entry.path,
         resolvedPath: absolute,
-        cwd,
+        cwd: this.cwd,
       })
       return false
     }
 
     // An archive can set properties of the extraction directory, but
     // it cannot replace it with a different kind of thing.
-    if (absolute === cwd && !dirTypes.has(entry.type)) return false
+    if (absolute === root && !dirTypes.has(entry.type)) return false
 
     // Do not change the ':' of a drive letter.
     if (this.win32) {
@@ -367,6 +400,24 @@ export class UnpackBase<
       entry.path = pRoot + wc.encode(entry.path.slice(pRoot.length))
     }
     entry.absolute = absolute
+
+    // A second entry for the same path is not silently lost. The
+    // caller gets a warning as soon as the entry is read. Repeated
+    // directories are harmless, because making an existing
+    // directory again changes nothing.
+    const previous = this.#seen.get(absolute)
+    if (previous === undefined) this.#seen.set(absolute, entry.type)
+    else if (
+      !this.opt.strict &&
+      !dirTypes.has(previous) &&
+      !dirTypes.has(entry.type)
+    ) {
+      this.warn('TAR_ENTRY_ERROR', `duplicate path: ${entry.path}`, {
+        entry,
+        path: entry.path,
+        duplicate: true,
+      })
+    }
 
     // Never set the setuid, setgid, or sticky bit from an archive.
     if (typeof entry.mode === 'number') entry.mode &= 0o777
@@ -397,15 +448,15 @@ export class UnpackBase<
    */
   reservedPaths(entry: E): string[] {
     const { path, linkpath } = entry
-    const { cwd } = this
-    const absolute = this.resolve(cwd, path)
+    const { root } = this
+    const absolute = this.resolve(root, path)
     if (!linkpath) return [absolute]
     // The target of a symlink is relative to the directory of the
     // link. The target of a hard link is relative to the cwd.
     return [
       absolute,
       this.resolve(
-        entry.type === 'SymbolicLink' ? this.dirname(absolute) : cwd,
+        entry.type === 'SymbolicLink' ? this.dirname(absolute) : root,
         linkpath,
       ),
     ]
@@ -421,7 +472,7 @@ export class UnpackBase<
       umask: this.processUmask,
       preserve: this.preservePaths,
       unlink: this.unlink,
-      cwd: this.cwd,
+      cwd: this.root,
       mode,
     }
   }
@@ -488,7 +539,7 @@ export class UnpackBase<
     return entry.type === 'Link' ?
         linkpath.split('/')
       : relative(
-          this.cwd,
+          this.root,
           this.resolve(this.dirname(absolute), linkpath),
         ).split('/')
   }
@@ -501,16 +552,16 @@ export class UnpackBase<
    * symbolic link during the extraction is an error of the entry.
    */
   parentParts(absolute: string): string[] {
-    const { cwd } = this
-    const parent = absolute === cwd ? cwd : this.dirname(absolute)
-    return parent === cwd ? [] : relative(cwd, parent).split('/')
+    const { root } = this
+    const parent = absolute === root ? root : this.dirname(absolute)
+    return parent === root ? [] : relative(root, parent).split('/')
   }
 
   /** The error for a link target that goes through a symbolic link. */
   symlinkError(symlink: string, parts: string[]): SymlinkError {
     return new SymlinkError(
       symlink,
-      this.resolve(this.cwd, parts.join('/')),
+      this.resolve(this.root, parts.join('/')),
     )
   }
 }
@@ -524,6 +575,26 @@ const deleteName = (path: string) =>
   Array.from(crypto.getRandomValues(new Uint8Array(16)), b =>
     b.toString(16).padStart(2, '0'),
   ).join('')
+
+/**
+ * Remove a directory tree without keeping a list of its entries in
+ * memory. The file system is asked for each directory when it is
+ * reached.
+ */
+const removeTree = async (fs: ExtractFS, path: string): Promise<void> => {
+  if (fs.rm) return fs.rm(path, { recursive: true, force: true })
+  const st = await fs.lstat(path)
+  if (st.isDirectory()) {
+    for (const name of await (
+      fs.readdir as (path: string) => Promise<string[]>
+    )(path)) {
+      await removeTree(fs, path + '/' + name)
+    }
+    await fs.rmdir(path)
+  } else {
+    await fs.unlink(path)
+  }
+}
 
 /**
  * Extracts the entries of an archive with async file system
@@ -542,6 +613,12 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
   #wake?: () => void
   #checkedCwd: boolean = false
   #cwdCheck?: Promise<void>
+  // The temporary directory of a transactional extraction, and the
+  // empty directory that it replaces.
+  #stage?: {
+    dir: string
+    target: string
+  }
 
   constructor(opt: ExtractOptions) {
     super(opt)
@@ -559,6 +636,7 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
     const reader = new TarReader(input, this.readerOptions())
     const { onEntry } = this.opt
     const stream = !!this.opt.transform
+    await this.#begin()
     try {
       while (!this.fatal) {
         const entry = reader.poll()
@@ -601,6 +679,25 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
     }
     await reader.return().catch(er => this.fail(er))
     while (this.#active > 0) await this.#idle()
+    // A failure to decompress means that the archive is not complete:
+    // there is no useful partial tree to keep. Other failures keep
+    // the entries that were already made, as before.
+    const aborted =
+      !!this.fatal &&
+      typeof this.fatal.error === 'object' &&
+      this.fatal.error !== null &&
+      (this.fatal.error as { tarCode?: string }).tarCode === 'TAR_ABORT'
+    if (this.fatal && aborted) {
+      await this.#rollback()
+    } else {
+      try {
+        await this.#commit()
+      } catch (er) {
+        this.fail(er)
+        await this.#rollback()
+      }
+    }
+    this.root = this.cwd
     if (this.fatal) {
       const { error } = this.fatal
       if (error && typeof error === 'object' && 'tarCode' in error) {
@@ -608,6 +705,71 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
       }
       throw error
     }
+  }
+
+  // Extract into a temporary directory beside `cwd` when `cwd` is
+  // absent or empty. A damaged archive cannot leave a partial tree
+  // there, and the tree appears at `cwd` in one rename. Otherwise,
+  // extract in place as before.
+  async #begin(): Promise<void> {
+    const fs = this.#fs
+    if (this.preservePaths || this.win32 || !fs.readdir) {
+      return
+    }
+    const target = this.cwd
+    const parent = this.dirname(target)
+    if (!parent || parent === target) return
+    let entries: string[]
+    try {
+      const st = await fs.lstat(target)
+      // The extraction writes through a symbolic link to a
+      // directory. A temporary directory would replace the link.
+      if (st.isSymbolicLink() || !st.isDirectory()) return
+      entries = await fs.readdir(target)
+    } catch (er) {
+      // The extraction directory must exist. If it does not, the
+      // normal extraction makes the same `CwdError`.
+      return
+    }
+    if (entries.length) return
+
+    const dir =
+      parent +
+      '/.tar-' +
+      Array.from(crypto.getRandomValues(new Uint8Array(8)), b =>
+        b.toString(16).padStart(2, '0'),
+      ).join('')
+    try {
+      await fs.mkdir(dir, { mode: 0o700 })
+    } catch {
+      return
+    }
+    this.#stage = { dir, target }
+    this.root = dir
+    this.#checkedCwd = false
+    this.#cwdCheck = undefined
+  }
+
+  // Move the finished tree to `cwd`. On POSIX, `rename` replaces the
+  // empty directory in one step.
+  async #commit(): Promise<void> {
+    const stage = this.#stage
+    if (!stage) return
+    const fs = this.#fs
+    const { dir, target } = stage
+    await fs.rename(dir, target)
+    this.#stage = undefined
+  }
+
+  // Remove the temporary tree, and put back an empty directory that
+  // was moved aside. This uses no memory for the entries that were
+  // written.
+  async #rollback(): Promise<void> {
+    const stage = this.#stage
+    if (!stage) return
+    this.#stage = undefined
+    this.root = stage.target
+    await removeTree(this.#fs, stage.dir).catch(() => {})
   }
 
   // Resolves when an entry that is in work is done.
@@ -650,7 +812,7 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
   // The extraction directory must exist. Entries that start at the
   // same time share one check.
   #checkCwd(): Promise<void> {
-    return (this.#cwdCheck ??= this.#mkdir(this.cwd, this.dmode).then(
+    return (this.#cwdCheck ??= this.#mkdir(this.root, this.dmode).then(
       () => {
         this.#checkedCwd = true
       },
@@ -668,11 +830,11 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
   ): Promise<void> {
     const fs = this.#fs
     const absolute = entry.absolute as string
-    const { cwd } = this
+    const { root } = this
     if (!this.#checkedCwd) await this.#checkCwd()
-    if (absolute !== cwd) {
+    if (absolute !== root) {
       const parent = this.dirname(absolute)
-      if (parent !== cwd) await this.#mkdir(parent, this.dmode)
+      if (parent !== root) await this.#mkdir(parent, this.dmode)
     }
 
     // Remove what is at the path, if the entry cannot use it.
@@ -687,7 +849,7 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
         ) {
           await fs.chmod(absolute, entry.mode)
         }
-      } else if (absolute !== cwd) {
+      } else if (absolute !== root) {
         if (st.isDirectory()) await fs.rmdir(absolute)
         else await this.#unlink(absolute)
       }
@@ -701,7 +863,7 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
       await this.#ensureNoSymlink(this.linkParts(entry, absolute))
       const linkpath = String(entry.linkpath)
       if (entry.type === 'Link') {
-        await fs.link(this.resolve(cwd, linkpath), absolute)
+        await fs.link(this.resolve(root, linkpath), absolute)
       } else {
         await fs.symlink(linkpath, absolute)
       }
@@ -719,7 +881,7 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
 
   async #ensureNoSymlink(parts: string[]): Promise<void> {
     if (this.preservePaths) return
-    let t = this.cwd
+    let t = this.root
     for (const p of parts) {
       t = this.resolve(t, p)
       const st = await this.#fs.lstat(t).catch(() => undefined)
@@ -915,14 +1077,14 @@ export class UnpackSync extends UnpackBase<
   #extract(entry: ReadEntrySync, reader: TarReaderSync): void {
     const fs = this.#fs
     const absolute = entry.absolute as string
-    const { cwd } = this
+    const { root } = this
     if (!this.#checkedCwd) {
-      this.#mkdir(cwd, this.dmode)
+      this.#mkdir(root, this.dmode)
       this.#checkedCwd = true
     }
-    if (absolute !== cwd) {
+    if (absolute !== root) {
       const parent = this.dirname(absolute)
-      if (parent !== cwd) this.#mkdir(parent, this.dmode)
+      if (parent !== root) this.#mkdir(parent, this.dmode)
     }
 
     // Remove what is at the path, if the entry cannot use it.
@@ -940,7 +1102,7 @@ export class UnpackSync extends UnpackBase<
         ) {
           fs.chmodSync(absolute, entry.mode)
         }
-      } else if (absolute !== cwd) {
+      } else if (absolute !== root) {
         if (st.isDirectory()) fs.rmdirSync(absolute)
         else this.#unlink(absolute)
       }
@@ -954,7 +1116,7 @@ export class UnpackSync extends UnpackBase<
       this.#ensureNoSymlink(this.linkParts(entry, absolute))
       const linkpath = String(entry.linkpath)
       if (entry.type === 'Link') {
-        fs.linkSync(this.resolve(cwd, linkpath), absolute)
+        fs.linkSync(this.resolve(root, linkpath), absolute)
       } else {
         fs.symlinkSync(linkpath, absolute)
       }
@@ -972,7 +1134,7 @@ export class UnpackSync extends UnpackBase<
 
   #ensureNoSymlink(parts: string[]): void {
     if (this.preservePaths) return
-    let t = this.cwd
+    let t = this.root
     for (const p of parts) {
       t = this.resolve(t, p)
       let st: ExtractStats

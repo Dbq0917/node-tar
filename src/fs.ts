@@ -59,6 +59,20 @@ export type ExtractFileHandle = {
 export type ExtractFS = {
   /** Without it, the flag of `open` is `'w'`. */
   constants?: OpenConstants
+  /**
+   * The names in a directory. The extraction uses it to find an empty
+   * destination for a transaction, and to remove a transaction that
+   * did not finish.
+   */
+  readdir?(path: string): Promise<string[]>
+  /**
+   * Remove a directory tree. When it is not set, the extraction
+   * removes the tree one entry at a time.
+   */
+  rm?(
+    path: string,
+    options: { recursive?: boolean; force?: boolean },
+  ): Promise<void>
   open(
     path: string,
     flags: string | number,

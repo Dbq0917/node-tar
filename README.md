@@ -1652,6 +1652,16 @@ Order and resources:
   written in the order of the archive. A link also waits for the entry
   of its target. Paths that differ only in case or in Unicode form are
   the same path for this rule.
+- When the extraction directory is empty, the async extraction first
+  writes into a temporary directory beside it and moves the finished
+  tree into place. A `TAR_ABORT` from the codec, such as an archive
+  that ends early, removes the temporary tree, so it leaves no partial
+  entries in the extraction directory. Other entry errors keep the
+  entries that were already made.
+- A second non-directory entry for a path is a `TAR_ENTRY_ERROR`
+  warning when it is read: the later entry is written, but it is not
+  silently lost. In `strict` mode, repeated paths keep the old
+  overwrite behavior.
 - The decompression ratio is limited. See
   [`maxDecompressionRatio`](#maxdecompressionratio).
 - A PAX header or a GNU long name entry of more than
