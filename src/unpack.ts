@@ -513,6 +513,25 @@ export class UnpackBase<
       this.resolve(this.cwd, parts.join('/')),
     )
   }
+
+  /**
+   * The absolute form of an archive path, after the path options, to
+   * compare the target of a hard link with the paths in an archive.
+   */
+  pathKey(path: string): string {
+    if (this.strip) {
+      const parts = path.split('/')
+      if (parts.length < this.strip) return ''
+      path = parts.slice(this.strip).join('/')
+    }
+    if (!this.preservePaths) path = stripAbsolutePath(path)[1]
+    return this.resolve(this.cwd, path)
+  }
+
+  /** The absolute form of the target of a link, after `check()`. */
+  linkKey(linkpath: string): string {
+    return this.resolve(this.cwd, linkpath)
+  }
 }
 
 // Unlinks on Windows are not atomic. A file that is made at the path
@@ -537,6 +556,13 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
   #fs: ExtractFS
   #reservations: PathReservations
   #jobs: number
+  #input?: TarInput
+  // The paths of the archive, for a hard link whose target comes
+  // after it. `null` when the input cannot be read a second time.
+  #targets?: Set<string> | null
+  // Hard links whose target comes later in the archive.
+  #pending = new Map<string, ReadEntry>()
+  #flushing: boolean = false
   // the number of entries that are in work
   #active: number = 0
   #wake?: () => void
@@ -556,6 +582,7 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
    * the extraction.
    */
   async extract(input: TarInput): Promise<void> {
+    this.#input = input
     const reader = new TarReader(input, this.readerOptions())
     const { onEntry } = this.opt
     const stream = !!this.opt.transform
@@ -571,6 +598,10 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
         // The caller took the content, so there is nothing to write.
         if (entry.bodyUsed) continue
         if (!this.check(entry)) continue
+
+        // A later entry for the same path replaces a hard link that
+        // waits for its target.
+        this.#pending.delete(entry.absolute as string)
 
         // A file whose content is all in memory is written while the
         // next entries are read. Other files are written as their
@@ -601,6 +632,7 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
     }
     await reader.return().catch(er => this.fail(er))
     while (this.#active > 0) await this.#idle()
+    await this.#flushLinks()
     if (this.fatal) {
       const { error } = this.fatal
       if (error && typeof error === 'object' && 'tarCode' in error) {
@@ -608,6 +640,65 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
       }
       throw error
     }
+  }
+
+  // The paths of an input that can be read again. A stream cannot,
+  // so a hard link to a later target is reported as before.
+  async #scanTargets(): Promise<Set<string> | null> {
+    if (this.#targets !== undefined) return this.#targets
+    const input = this.#input
+    if (!(input instanceof Uint8Array || input instanceof ArrayBuffer)) {
+      return (this.#targets = null)
+    }
+    const paths = new Set<string>()
+    const reader = new TarReader(input, {
+      ...this.readerOptions(),
+      filter: undefined,
+      onwarn: () => {},
+    })
+    try {
+      for (;;) {
+        const entry = reader.poll()
+        if (entry === null) break
+        if (entry === undefined) {
+          await reader.fill()
+          continue
+        }
+        paths.add(this.pathKey(entry.path))
+      }
+    } finally {
+      await reader.return()
+    }
+    return (this.#targets = paths)
+  }
+
+  // Keep a hard link for the end if its target is later in the
+  // archive. A target that is nowhere in the archive keeps the old
+  // behavior: the link fails, and the extraction reports it.
+  async #deferLink(entry: ReadEntry): Promise<boolean> {
+    const paths = await this.#scanTargets()
+    const target = this.linkKey(String(entry.linkpath))
+    if (target === entry.absolute || !paths?.has(target)) return false
+    this.#pending.set(entry.absolute as string, entry)
+    return true
+  }
+
+  async #flushLinks(): Promise<void> {
+    this.#flushing = true
+    for (const entry of this.#pending.values()) {
+      if (this.fatal) break
+      try {
+        await this.#extract(entry, [], undefined)
+      } catch (er) {
+        try {
+          this.entryError(er, entry)
+        } catch (fatal) {
+          this.fail(fatal)
+        }
+      }
+    }
+    this.#pending.clear()
+    this.#flushing = false
   }
 
   // Resolves when an entry that is in work is done.
@@ -701,7 +792,18 @@ export class Unpack extends UnpackBase<ReadEntry, ExtractOptions> {
       await this.#ensureNoSymlink(this.linkParts(entry, absolute))
       const linkpath = String(entry.linkpath)
       if (entry.type === 'Link') {
-        await fs.link(this.resolve(cwd, linkpath), absolute)
+        try {
+          await fs.link(this.resolve(cwd, linkpath), absolute)
+        } catch (er) {
+          if (
+            !this.#flushing &&
+            (er as { code?: unknown })?.code === 'ENOENT' &&
+            (await this.#deferLink(entry))
+          ) {
+            return
+          }
+          throw er
+        }
       } else {
         await fs.symlink(linkpath, absolute)
       }
@@ -879,6 +981,13 @@ export class UnpackSync extends UnpackBase<
 > {
   #fs: ExtractFSSync
   #checkedCwd: boolean = false
+  #input?: TarInputSync
+  // The paths of the archive, for a hard link whose target comes
+  // after it. `null` when the input cannot be read a second time.
+  #targets?: Set<string> | null
+  // Hard links whose target comes later in the archive.
+  #pending = new Map<string, ReadEntrySync>()
+  #flushing: boolean = false
 
   constructor(opt: ExtractOptionsSync) {
     super(opt)
@@ -887,6 +996,7 @@ export class UnpackSync extends UnpackBase<
 
   /** Extract the archive. Throws the first error that stops it. */
   extract(input: TarInputSync): void {
+    this.#input = input
     const reader = new TarReaderSync(input, this.readerOptions())
     const { onEntry } = this.opt
     try {
@@ -894,18 +1004,66 @@ export class UnpackSync extends UnpackBase<
         onEntry?.(entry)
         if (entry.bodyUsed) continue
         if (!this.check(entry)) continue
+        // A later entry for the same path replaces a hard link that
+        // waits for its target.
+        this.#pending.delete(entry.absolute as string)
         try {
           this.#extract(entry, reader)
         } catch (er) {
           this.entryError(er, entry)
         }
       }
+      this.#flushLinks()
     } catch (error) {
       if (error && typeof error === 'object' && 'tarCode' in error) {
         Object.assign(error, { cwd: this.cwd })
       }
       throw error
     }
+  }
+
+  #scanTargets(): Set<string> | null {
+    if (this.#targets !== undefined) return this.#targets
+    const input = this.#input
+    if (!(input instanceof Uint8Array || input instanceof ArrayBuffer)) {
+      return (this.#targets = null)
+    }
+    const paths = new Set<string>()
+    const reader = new TarReaderSync(input, {
+      ...this.readerOptions(),
+      filter: undefined,
+      onwarn: () => {},
+    })
+    try {
+      for (const entry of reader) paths.add(this.pathKey(entry.path))
+    } finally {
+      reader.return()
+    }
+    return (this.#targets = paths)
+  }
+
+  // Keep a hard link for the end if its target is later in the
+  // archive. A target that is nowhere in the archive keeps the old
+  // behavior: the link fails, and the extraction reports it.
+  #deferLink(entry: ReadEntrySync): boolean {
+    const paths = this.#scanTargets()
+    const target = this.linkKey(String(entry.linkpath))
+    if (target === entry.absolute || !paths?.has(target)) return false
+    this.#pending.set(entry.absolute as string, entry)
+    return true
+  }
+
+  #flushLinks(): void {
+    this.#flushing = true
+    for (const entry of this.#pending.values()) {
+      try {
+        this.#extract(entry, undefined as unknown as TarReaderSync)
+      } catch (er) {
+        this.entryError(er, entry)
+      }
+    }
+    this.#pending.clear()
+    this.#flushing = false
   }
 
   #mkdir(dir: string, mode: number): void {
@@ -954,7 +1112,18 @@ export class UnpackSync extends UnpackBase<
       this.#ensureNoSymlink(this.linkParts(entry, absolute))
       const linkpath = String(entry.linkpath)
       if (entry.type === 'Link') {
-        fs.linkSync(this.resolve(cwd, linkpath), absolute)
+        try {
+          fs.linkSync(this.resolve(cwd, linkpath), absolute)
+        } catch (er) {
+          if (
+            !this.#flushing &&
+            (er as { code?: unknown })?.code === 'ENOENT' &&
+            this.#deferLink(entry)
+          ) {
+            return
+          }
+          throw er
+        }
       } else {
         fs.symlinkSync(linkpath, absolute)
       }

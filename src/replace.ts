@@ -7,6 +7,7 @@ import {
   writeChunksSync,
 } from './create.js'
 import type { ReplaceOptions, ReplaceOptionsSync } from './options.js'
+import { NO_MTIME_FRACTION } from './options.js'
 import type { PackInput, PackInputSync } from './pack.js'
 import { Parser } from './parser.js'
 
@@ -138,7 +139,7 @@ export const replace = async (
   const opt = dealias<ReplaceOptions>(options)
   check(opt, files)
   const { fs, file } = opt
-  const pack = packFiles(opt, files)
+  const pack = packFiles({ ...opt, [NO_MTIME_FRACTION]: true }, files)
   if (pack.codec) throw new TypeError(compressed().message)
   const handle = await fs.open(file, 'r+').catch(er => {
     if ((er as { code?: string })?.code !== 'ENOENT') throw er
@@ -169,7 +170,7 @@ export const replaceSync = (
   const opt = dealias<ReplaceOptionsSync>(options)
   check(opt, files)
   const { fs, file } = opt
-  const pack = packFilesSync(opt, files)
+  const pack = packFilesSync({ ...opt, [NO_MTIME_FRACTION]: true }, files)
   if (pack.codec) throw new TypeError(compressed().message)
   let fd: number
   try {

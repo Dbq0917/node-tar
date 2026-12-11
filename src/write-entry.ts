@@ -47,6 +47,8 @@ export type EncodeOptions = {
   prefix?: string
   /** Write no PAX header for a field that does not fit the header. */
   noPax?: boolean
+  /** A global PAX header has the exact `mtime`, including a fraction. */
+  mtimeInGlobal?: boolean
 }
 
 const encoder = new TextEncoder()
@@ -160,6 +162,10 @@ export class WriteEntry {
       atime,
       ctime,
     })
+    this.header.mtimeInGlobal =
+      opt.mtimeInGlobal ||
+      this.type === 'Link' ||
+      this.type === 'SymbolicLink'
     if (!this.header.encode(block) || opt.noPax) return [block]
     const { dev, ino, nlink } = this
     return [

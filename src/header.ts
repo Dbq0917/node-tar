@@ -34,6 +34,8 @@ export type HeaderData = {
   atime?: Date
   ctime?: Date
   mtime?: Date
+  /** A global PAX header has the exact `mtime`, including a fraction. */
+  mtimeInGlobal?: boolean
 
   // fields that are common in extended PAX headers, but not in the
   // "standard" tar header block
@@ -67,6 +69,7 @@ export class Header implements HeaderData {
   atime?: Date
   ctime?: Date
   mtime?: Date
+  mtimeInGlobal?: boolean
 
   charset?: string
   comment?: string
@@ -257,7 +260,9 @@ export class Header implements HeaderData {
     this.needPax = encNumber(buf, off + 108, 8, this.uid) || this.needPax
     this.needPax = encNumber(buf, off + 116, 8, this.gid) || this.needPax
     this.needPax = encNumber(buf, off + 124, 12, this.size) || this.needPax
-    this.needPax = encDate(buf, off + 136, 12, this.mtime) || this.needPax
+    this.needPax =
+      encDate(buf, off + 136, 12, this.mtime, true, this.mtimeInGlobal) ||
+      this.needPax
     buf[off + 156] = Number(this.#type.codePointAt(0))
     this.needPax =
       encString(buf, off + 157, 100, this.linkpath) || this.needPax
@@ -277,9 +282,9 @@ export class Header implements HeaderData {
     } else {
       this.needPax = encString(buf, off + 345, 130, prefix) || this.needPax
       this.needPax =
-        encDate(buf, off + 476, 12, this.atime) || this.needPax
+        encDate(buf, off + 476, 12, this.atime, false) || this.needPax
       this.needPax =
-        encDate(buf, off + 488, 12, this.ctime) || this.needPax
+        encDate(buf, off + 488, 12, this.ctime, false) || this.needPax
     }
 
     let sum = 8 * 0x20
@@ -487,16 +492,28 @@ const padOctal = (str: string, size: number) =>
   : '0'.repeat(size - str.length - 2) + str + ' ') + '\0'
 
 // The ustar field stores whole seconds. A fraction is not an integer,
-// and the base-256 encoder rejects it. Flooring matches the octal field.
+// and the base-256 encoder rejects it. Flooring matches the octal
+// field, but a fraction is lost, so the entry needs a PAX header.
 const encDate = (
   buf: Uint8Array,
   off: number,
   size: 8 | 12,
   date?: Date,
-) =>
-  date === undefined ? false : (
-    encNumber(buf, off, size, Math.floor(date.getTime() / 1000))
+  keepFraction: boolean = false,
+  fractionInGlobal: boolean = false,
+) => {
+  if (date === undefined) return false
+  const ms = date.getTime()
+  const seconds = Math.floor(ms / 1000)
+  const needPax = encNumber(buf, off, size, seconds)
+  return (
+    needPax ||
+    (keepFraction &&
+      !fractionInGlobal &&
+      Number.isFinite(ms) &&
+      ms !== seconds * 1000)
   )
+}
 
 // pad with nulls, return true if it's longer or non-ascii
 const encString = (

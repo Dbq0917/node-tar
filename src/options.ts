@@ -22,6 +22,9 @@ export const ownOptions = <T extends object>(
   more?: Partial<T>,
 ): T => Object.assign(Object.create(null) as T, opt, more)
 
+/** A pack that does not keep the fractional part of an `mtime`. */
+export const NO_MTIME_FRACTION = Symbol('noMtimeFraction')
+
 /**
  * The value of an option that is a count, such as `jobs`: the
  * default if the option is not set or is 0, and a `TypeError` if the
@@ -274,6 +277,8 @@ export type ExtractOptionsSync = ReadOptionsSync &
 
 /** The options that `Pack` and `PackSync` share. */
 export type PackOptionsBase<E extends EntryData> = WarnOptions & {
+  /** Internal: keep no fraction of an `mtime`. */
+  [NO_MTIME_FRACTION]?: boolean
   /**
    * The absolute path of the directory that the paths to add are
    * relative to. A pack needs it, and `fs`, to add a path. A path

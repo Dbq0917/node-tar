@@ -14,20 +14,31 @@ import type {
 } from './fs.js'
 import {
   countOption,
+  NO_MTIME_FRACTION,
   ownOptions,
   type PackOptions,
   type PackOptionsBase,
   type PackOptionsSync,
 } from './options.js'
-import { isAbsolute, relative, resolve } from './path.js'
+import { Pax } from './pax.js'
+import { dirname, isAbsolute, relative, resolve } from './path.js'
 import type { ReadEntry, ReadEntrySync } from './read-entry.js'
 import { stripAbsolutePath } from './strip-absolute-path.js'
 import { toStream } from './to-stream.js'
 import { warn } from './warn.js'
-import { win32IsAbsolute, win32Resolve } from './win32-path.js'
+import {
+  win32Dirname,
+  win32IsAbsolute,
+  win32Resolve,
+  win32Root,
+} from './win32-path.js'
 import { WriteEntry, type EncodeOptions } from './write-entry.js'
 
 const MAX_READ = 16 * 1024 * 1024
+// A global PAX header for each distinct mtime keeps the fraction.
+// Past these limits, a header for each second keeps the archive small.
+const MAX_EXACT_MTIME_HEADERS = 200
+const MAX_COARSE_MTIME_HEADERS = 20
 const noop = () => {}
 
 const blockLength = (size: number) => 512 * Math.ceil(size / 512)
@@ -93,6 +104,34 @@ const more = (path: string, size: number) =>
     path,
   )
 const pathOf = (entry: WriteEntry) => entry.absolute ?? entry.path
+// A symbolic link target that names a path in the cwd is made relative
+// to the link, so that it still points at the same object after the
+// archive is moved to another system. A target outside the cwd keeps
+// its absolute form: it does not name an object in the archive.
+const portableLinkpath = (
+  linkpath: string,
+  linkAbsolute: string,
+  cwd: string,
+  win32: boolean,
+) => {
+  const target = win32 ? slashes(linkpath) : linkpath
+  if (!(win32 ? win32IsAbsolute(target) : isAbsolute(target))) {
+    return linkpath
+  }
+  const root = win32 ? win32Root(cwd) : '/'
+  const targetAbsolute =
+    win32 ? win32Resolve('/', target) : resolve(target)
+  if ((win32 ? win32Root(targetAbsolute) : '/') !== root) {
+    return linkpath
+  }
+  const base = cwd.endsWith('/') ? cwd : cwd + '/'
+  if (targetAbsolute !== cwd && !targetAbsolute.startsWith(base)) {
+    return linkpath
+  }
+  const link = win32 ? slashes(linkAbsolute) : linkAbsolute
+  const from = win32 ? win32Dirname(link) : dirname(link)
+  return relative(from, targetAbsolute) || '.'
+}
 const tooLong = (entry: WriteEntry) =>
   Object.assign(new Error('writing more data than expected'), {
     path: pathOf(entry),
@@ -179,6 +218,14 @@ export abstract class PackBase<
   maxReadSize: number
   /** The options of `WriteEntry.encode`. */
   header: EncodeOptions
+  #globalAllowed: boolean
+  #globalMtimeMs?: number
+  #globalExact: boolean = false
+  #globalExactCount: number = 0
+  #globalCoarseCount: number = 0
+  #globalStopped: boolean = false
+  #allPaths: boolean = true
+  #noMtimeFraction: boolean
   /** The compression of the output. */
   codec?: Codec
   codecOptions?: Record<string, unknown>
@@ -208,6 +255,15 @@ export abstract class PackBase<
       prefix: prefix && this.win32 ? slashes(prefix) : prefix,
       noPax,
     }
+    // A global PAX header can carry the fractional part of the
+    // mtime for each entry. It is not used when `onWriteEntry` can
+    // change an mtime, or when another option writes no PAX header.
+    this.#noMtimeFraction = !!opt[NO_MTIME_FRACTION]
+    this.#globalAllowed =
+      !this.#noMtimeFraction &&
+      !opt.noMtime &&
+      !opt.noPax &&
+      !opt.onWriteEntry
     const cwd = opt.cwd && (this.win32 ? slashes(opt.cwd) : opt.cwd)
     // This code has no working directory to make a path absolute.
     if (cwd && !(this.win32 ? win32IsAbsolute : isAbsolute)(cwd)) {
@@ -284,6 +340,7 @@ export abstract class PackBase<
   }
 
   protected push(item: PackJob | WriteEntry | E | S): void {
+    if (!(item instanceof PackJob)) this.#allPaths = false
     const node = { item }
     if (this.tail) this.tail.next = node
     else this.head = node
@@ -426,6 +483,14 @@ export abstract class PackBase<
   ): WriteEntry {
     const { processUid, processUname = '' } = this.opt
     const uid = Number(stat.uid)
+    if (type === 'SymbolicLink' && linkpath !== undefined && this.cwd) {
+      linkpath = portableLinkpath(
+        linkpath,
+        job.absolute,
+        this.cwd,
+        this.win32,
+      )
+    }
     const entry = new WriteEntry(
       {
         path: job.path,
@@ -447,6 +512,72 @@ export abstract class PackBase<
     )
     entry.absolute = job.absolute
     return this.#finish(entry, true)
+  }
+
+  /**
+   * The global PAX header for an `mtime` with a fraction, before an
+   * entry. One header keeps the fraction for each entry with that
+   * mtime without the 1024 bytes of a PAX header for each one.
+   */
+  protected globalHeader(entry: WriteEntry): Uint8Array | undefined {
+    if (
+      !this.#globalAllowed ||
+      !this.#allPaths ||
+      !entry.absolute ||
+      this.#globalStopped
+    ) {
+      return
+    }
+    if (entry.type === 'Link' || entry.type === 'SymbolicLink') return
+    const mtime = entry.mtime
+    if (!mtime) return
+    const ms = mtime.getTime()
+    if (!Number.isFinite(ms)) return
+    const written = this.#globalMtimeMs
+    if (written === ms && this.#globalExact) return
+    const second = Math.floor(ms / 1000)
+    if (
+      this.#globalExact === false &&
+      written !== undefined &&
+      written === second * 1000
+    ) {
+      return
+    }
+    // A whole second is exact in the basic header, unless a global
+    // header is already in effect and must be changed.
+    if (written === undefined && ms % 1000 === 0) return
+    if (this.#globalExactCount < MAX_EXACT_MTIME_HEADERS) {
+      this.#globalExactCount++
+      this.#globalExact = true
+      this.#globalMtimeMs = ms
+      return new Pax({ mtime }, true).encode()
+    }
+    if (this.#globalCoarseCount < MAX_COARSE_MTIME_HEADERS) {
+      this.#globalCoarseCount++
+      this.#globalExact = false
+      this.#globalMtimeMs = second * 1000
+      return new Pax({ mtime: new Date(second * 1000) }, true).encode()
+    }
+    this.#globalStopped = true
+    return
+  }
+
+  /** The encode options for an entry, with the global `mtime`. */
+  protected encodeOptions(entry: WriteEntry): EncodeOptions {
+    if (this.#noMtimeFraction || this.#globalStopped) {
+      return { ...this.header, mtimeInGlobal: true }
+    }
+    const ms = entry.mtime?.getTime()
+    if (
+      this.#globalMtimeMs !== undefined &&
+      ms !== undefined &&
+      (this.#globalExact ?
+        ms === this.#globalMtimeMs
+      : Math.floor(ms / 1000) === this.#globalMtimeMs / 1000)
+    ) {
+      return { ...this.header, mtimeInGlobal: true }
+    }
+    return this.header
   }
 
   /**
@@ -866,7 +997,12 @@ export class Pack
       await this.opt.onWriteEntry?.(entry)
       // The header goes in the space before a body that is in `buf`.
       const whole = buf && entry.body === body && entry.size === size
-      yield* entry.encode(this.header, whole ? buf : undefined)
+      const global = this.globalHeader(entry)
+      if (global) yield global
+      yield* entry.encode(
+        this.encodeOptions(entry),
+        whole ? buf : undefined,
+      )
       if (!whole) yield* bodyBlocks(entry)
       ok = true
     } finally {
@@ -901,7 +1037,7 @@ export class Pack
     const entry = this.addedEntry(item)
     if (!entry) return
     await this.opt.onWriteEntry?.(entry)
-    yield* entry.encode(this.header)
+    yield* entry.encode(this.encodeOptions(entry))
     yield* bodyBlocks(entry)
   }
 }
@@ -1030,7 +1166,13 @@ export class PackSync
       // The header goes in the space before a body that is in `buf`.
       const whole =
         buf && entry.body === body && entry.size === Number(stat.size)
-      yield* entry.encode(this.header, whole ? buf : undefined)
+      const global = this.globalHeader(entry)
+      const blocks = entry.encode(
+        this.encodeOptions(entry),
+        whole ? buf : undefined,
+      )
+      if (global) yield concat([global, ...blocks])
+      else yield* blocks
       if (!whole) yield* bodyBlocksSync(entry)
       ok = true
     } finally {
@@ -1066,7 +1208,7 @@ export class PackSync
     const entry = this.addedEntry(item)
     if (!entry) return
     this.opt.onWriteEntry?.(entry)
-    yield* entry.encode(this.header)
+    yield* entry.encode(this.encodeOptions(entry))
     yield* bodyBlocksSync(entry)
   }
 }
